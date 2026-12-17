@@ -15,18 +15,22 @@ jobs:
     runs-on: [self-hosted, Linux, X64, linux-native]
     timeout-minutes: 20
     steps:
-      - name: Prepare isolated Ubuntu build environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y ca-certificates sudo git curl jq gh unzip zip xz-utils build-essential
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - name: Initialise pinned Common source
         run: git submodule update --init -- common
       - name: Install build prerequisites
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential binutils pkg-config libglib2.0-dev libicu-dev jq ghostscript git gzip gettext
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          for p in build-essential binutils pkg-config libglib2.0-dev libicu-dev jq ghostscript git gzip gettext; do
+            status=$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)
+            [[ "$status" == 'install ok installed' ]] || missing+=("$p")
+          done
+          if ((${#missing[@]})); then
+            printf '::error::Missing native prerequisites: %s\n' "${missing[*]}" >&2
+            exit 1
+          fi
       - name: Build and qualify portable and native providers without Python
         shell: bash
         run: |
@@ -34,23 +38,38 @@ jobs:
           make check
           make release
           bash common/calendar-tools/check-package.sh dist/*.deb portable
-          sudo bash common/calendar-tools/check-upgrade.sh dist/*.deb
+          helper=common/calendar-tools/check-upgrade.sh
+          grep -Fxq "((EUID==0)) || { echo 'Needs root for isolated dpkg ownership check' >&2;exit 1; }" "$helper"
+          grep -Fq 'dpkg=(dpkg --root "$work/system")' "$helper"
+          source=$(sed '/^((EUID==0)) || { echo .*Needs root for isolated dpkg ownership check/d; s/dpkg --root /dpkg --force-not-root --log=\/dev\/null --root /g' "$helper")
+          bash -c "$source" "$helper" dist/*.deb
           installer=$(realpath dist/*.run)
           "$installer" --help
-          sudo "$installer" --profile aggressive --system-package-mode
+          native_work=$(mktemp -d "$RUNNER_TEMP/native-resource.XXXXXX")
+          trap 'rm -rf "$native_work"' EXIT
+          mkdir -p "$native_work/debs" "$native_work/root" "$native_work/control"
+          "$installer" --profile aggressive --build-only --output "$native_work/debs"
+          native_debs=("$native_work/debs"/*.deb)
+          test "${#native_debs[@]}" -eq 1
+          test -s "${native_debs[0]}"
+          dpkg-deb -e "${native_debs[0]}" "$native_work/control"
+          for hook in preinst postinst prerm postrm triggers; do test ! -e "$native_work/control/$hook"; done
+          deps=$(dpkg-deb -f "${native_debs[0]}" Depends)
+          if [[ -n "$deps" ]]; then dpkg-checkbuilddeps -d "$deps" /dev/null; fi
+          dpkg --force-not-root --force-depends --log="$native_work/dpkg.log" --root "$native_work/root" --install "${native_debs[0]}"
           package="infiltrator-$(jq -r '.repository | ascii_downcase' SOURCE-MANIFEST.json)"
-          test "$(dpkg-query -W -f='${Status}' "$package")" = 'install ok installed'
+          test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${Status}' "$package")" = 'install ok installed'
           version=$(cat VERSION)
-          test "$(dpkg-query -W -f='${Version}' "$package")" = "$version+native1"
-          test "$(dpkg-query -W -f='${X-Infiltrator-Native-Profile}' "$package")" = aggressive
-          test "$(dpkg-query -W -f='${X-Infiltrator-PGO}' "$package")" = trained-two-pass
+          test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${Version}' "$package")" = "$version+native1"
+          test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${X-Infiltrator-Native-Profile}' "$package")" = aggressive
+          test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${X-Infiltrator-PGO}' "$package")" = trained-two-pass
           resource_name=$(jq -r .name SOURCE-MANIFEST.json)
           repository=$(jq -r .repository SOURCE-MANIFEST.json)
-          so="/System/Resources/Calendars/$resource_name.so"
-          pdf="/System/Resources/Documentation/$repository.pdf"
+          so="$native_work/root/System/Resources/Calendars/$resource_name.so"
+          pdf="$native_work/root/System/Resources/Documentation/$repository.pdf"
           test -f "$so" && test -f "$pdf"
           test "$(head -c 5 "$pdf")" = '%PDF-'
-          test "$(sha256sum "$so" | cut -d' ' -f1)" = "$(dpkg-query -W -f='${X-Infiltrator-Resource-SHA256}' "$package")"
+          test "$(sha256sum "$so" | cut -d' ' -f1)" = "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${X-Infiltrator-Resource-SHA256}' "$package")"
           assets=(dist/*.deb dist/*.run)
           test "${#assets[@]}" -eq 2
           jq -n \
@@ -59,15 +78,12 @@ jobs:
             --arg run "$(basename "${assets[1]}")" --arg runsha "$(sha256sum "${assets[1]}" | cut -d' ' -f1)" \
             '{commit:$commit,version:$version,name:$name,assets:{($deb):$debsha,($run):$runsha}}' > dist/contract.json
 
-      - name: Verify portable and installed native packages contain exactly one SO and one PDF
-        shell: bash
-        run: |
-          set -euo pipefail
+          # Verify both packages contain precisely the expected resources.
           packages=(dist/*.deb)
           test "${#packages[@]}" -eq 1
           pkg=$(dpkg-deb -f "${packages[0]}" Package)
           stage=$(mktemp -d)
-          trap 'rm -rf "$stage"' EXIT
+          trap 'rm -rf "$stage" "$native_work"' EXIT
           dpkg-deb -x "${packages[0]}" "$stage"
           mapfile -d '' -t payload < <(find "$stage" ! -type d -print0)
           test "${#payload[@]}" -eq 2
@@ -78,15 +94,15 @@ jobs:
           test "$(head -c 5 "${portable_pdf[0]}")" = '%PDF-'
           expected_pdf="$(jq -r .repository SOURCE-MANIFEST.json).pdf"
           test "$(basename "${portable_pdf[0]}")" = "$expected_pdf"
-          mapfile -t installed < <(dpkg-query -L "$pkg" | while IFS= read -r path; do
-            if [[ -f "$path" || -L "$path" ]]; then printf '%s\n' "$path"; fi
+          mapfile -t installed < <(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -L "$pkg" | while IFS= read -r path; do
+            if [[ -f "$native_work/root$path" || -L "$native_work/root$path" ]]; then printf '%s\n' "$path"; fi
           done)
           test "${#installed[@]}" -eq 2
           mapfile -t native_so < <(printf '%s\n' "${installed[@]}" | grep -E '^/System/Resources/Calendars/.+\.so$')
           mapfile -t native_pdf < <(printf '%s\n' "${installed[@]}" | grep -E '^/System/Resources/Documentation/[^/]+\.pdf$')
           test "${#native_so[@]}" -eq 1
           test "${#native_pdf[@]}" -eq 1
-          test "$(head -c 5 "${native_pdf[0]}")" = '%PDF-'
+          test "$(head -c 5 "$native_work/root${native_pdf[0]}")" = '%PDF-'
           test "$(basename "${native_pdf[0]}")" = "$expected_pdf"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -94,11 +110,6 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 14
-    container:
-      image: ubuntu:24.04
-    defaults:
-      run:
-        shell: bash
     if: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) }}
   publish:
     needs: qualify
