@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           missing=()
-          for p in build-essential binutils pkg-config libglib2.0-dev libicu-dev jq ghostscript git gzip gettext; do
+          for p in build-essential binutils pkg-config libglib2.0-dev libicu-dev git gzip gettext; do
             status=$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)
             [[ "$status" == 'install ok installed' ]] || missing+=("$p")
           done
@@ -57,14 +57,14 @@ jobs:
           deps=$(dpkg-deb -f "${native_debs[0]}" Depends)
           if [[ -n "$deps" ]]; then dpkg-checkbuilddeps -d "$deps" /dev/null; fi
           dpkg --force-not-root --force-depends --log="$native_work/dpkg.log" --root "$native_work/root" --install "${native_debs[0]}"
-          package="infiltrator-$(jq -r '.repository | ascii_downcase' SOURCE-MANIFEST.json)"
+          . common/tools/temporal-metadata.sh
+          package="infiltrator-${repository,,}"
           test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${Status}' "$package")" = 'install ok installed'
           version=$(cat VERSION)
           test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${Version}' "$package")" = "$version+native1"
           test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${X-Infiltrator-Native-Profile}' "$package")" = aggressive
           test "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${X-Infiltrator-PGO}' "$package")" = trained-two-pass
-          resource_name=$(jq -r .name SOURCE-MANIFEST.json)
-          repository=$(jq -r .repository SOURCE-MANIFEST.json)
+          resource_name=$name
           so="$native_work/root/System/Resources/Calendars/$resource_name.so"
           pdf="$native_work/root/System/Resources/Documentation/$repository.pdf"
           test -f "$so" && test -f "$pdf"
@@ -72,11 +72,7 @@ jobs:
           test "$(sha256sum "$so" | cut -d' ' -f1)" = "$(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -W -f='${X-Infiltrator-Resource-SHA256}' "$package")"
           assets=(dist/*.deb dist/*.run)
           test "${#assets[@]}" -eq 2
-          jq -n \
-            --arg commit "$GITHUB_SHA" --arg version "$version" --arg name "$resource_name" \
-            --arg deb "$(basename "${assets[0]}")" --arg debsha "$(sha256sum "${assets[0]}" | cut -d' ' -f1)" \
-            --arg run "$(basename "${assets[1]}")" --arg runsha "$(sha256sum "${assets[1]}" | cut -d' ' -f1)" \
-            '{commit:$commit,version:$version,name:$name,assets:{($deb):$debsha,($run):$runsha}}' > dist/contract.json
+          bash common/tools/temporal-contract.sh > dist/contract.json
 
           # Verify both packages contain precisely the expected resources.
           packages=(dist/*.deb)
@@ -92,7 +88,7 @@ jobs:
           test "${#portable_so[@]}" -eq 1
           test "${#portable_pdf[@]}" -eq 1
           test "$(head -c 5 "${portable_pdf[0]}")" = '%PDF-'
-          expected_pdf="$(jq -r .repository SOURCE-MANIFEST.json).pdf"
+          expected_pdf="${repository}.pdf"
           test "$(basename "${portable_pdf[0]}")" = "$expected_pdf"
           mapfile -t installed < <(dpkg-query --admindir "$native_work/root/var/lib/dpkg" -L "$pkg" | while IFS= read -r path; do
             if [[ -f "$native_work/root$path" || -L "$native_work/root$path" ]]; then printf '%s\n' "$path"; fi
@@ -133,6 +129,8 @@ jobs:
             echo "$root/usr/bin" >> "$GITHUB_PATH"
           fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Initialise pinned release checks
+        run: git submodule update --init -- common
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: provider-qualified-${{ github.sha }}
