@@ -1,3 +1,5 @@
+> Historical notes for the previous implementation at `cefd394d8525`. See the [current build and test](../README.md#build-and-test).
+
 # Republic of China Minguo Calendar — copy validation
 
 ## Completed checks

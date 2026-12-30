@@ -1,70 +1,81 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Clock-specific logic stays local; Common owns generic code and ABI.
+SHELL := /bin/bash
 .DEFAULT_GOAL := all
-CC ?= cc
-PKG_CONFIG ?= pkg-config
-BUILD_DIR ?= build
+.DELETE_ON_ERROR:
 PROVIDER_REPOSITORY := Calendar-Minguo
 RESOURCE_NAME := Republic of China Minguo Calendar
-COMMON_DIR := common
+DEPENDENCIES :=
 COMMON_REVISION := 40229eeab44333eb49039826aca43e6e70e5259b
 COMMON_VERSION := 1.19.98
-COMMON_BUILD_DIR := $(abspath $(BUILD_DIR))/common
-COMMON_ARCHIVE := $(COMMON_BUILD_DIR)/libinfiltratr-common.a
-DEPENDENCIES := glib-2.0
-SOURCES := $(shell find src -type f -name '*.c' | LC_ALL=C sort)
-OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/obj/%.o,$(SOURCES))
-TARGET := $(BUILD_DIR)/$(RESOURCE_NAME).so
-TARGET_STAMP := $(BUILD_DIR)/.provider-built
-ifneq ($(strip $(DEPENDENCIES)),)
-DEP_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(DEPENDENCIES))
+PROFILE ?= portable
+BUILD_DIR ?= build
+B := $(BUILD_DIR)
+empty :=
+space := $(empty) $(empty)
+NAME := $(B)/$(RESOURCE_NAME).so
+TARGET := $(subst $(space),\ ,$(NAME))
+CXXOPTS := -std=c++20 -ffp-contract=off -Wall -Wextra -Wshadow -Wpedantic -Werror -Wformat=2 -Icommon/include -Isrc -I$(B)
+DEF := -fPIC -fvisibility=hidden -ffreestanding -fno-builtin -fno-rtti -fno-exceptions -fno-tree-loop-distribute-patterns -fstack-protector-strong
+LINK := -shared -nostdlib -Wl,--version-script=exports.map,-z,defs,-z,relro,-z,now,-z,noexecstack,--gc-sections
+ifeq ($(PROFILE),portable)
+  OPT := -O2 -flto $(if $(filter x86_64,$(shell uname -m)),-march=x86-64 -mtune=generic)
+else ifneq ($(filter $(PROFILE),native aggressive),)
+  OPT := -O3 -flto $(if $(filter x86_64,$(shell uname -m)),-march=native -mtune=native,-mcpu=native)
+else
+  $(error Invalid profile $(PROFILE))
 endif
-ifneq ($(filter glib-2.0,$(DEPENDENCIES)),)
-DEP_LIBS := $(shell $(PKG_CONFIG) --libs glib-2.0)
-endif
-CPPFLAGS += -I$(COMMON_DIR)/include -Iinclude -Isrc -Isrc/support -Isrc/calendars -Isrc/calendars/engine -Isrc/clocks \
-    -include include/provider-config.h -DGETTEXT_PACKAGE=\"infiltrator-calendar-minguo\" \
-    -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_74 \
-    -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_74
-CFLAGS ?= -O2 -g
-CFLAGS += -std=c11 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections \
-    -Wall -Wextra -Wpedantic -Werror -Wformat=2 -Wshadow -Wstrict-prototypes \
-    -Wmissing-prototypes -fstack-protector-strong -fno-common \
-    -ffile-prefix-map=$(CURDIR)=. -fdebug-prefix-map=$(CURDIR)=.
-LDLIBS += $(DEP_LIBS) -lm -ldl -pthread
-.PHONY: common-check
+PGO := $(abspath $(B))/pgo
+OPTS := $(B)/.compile-options
+API := $(addprefix common/include/infiltratr/,temporal_calendar.h temporal.h temporal_runtime.h temporal_resource.h)
+.PHONY: all clean check verify-installed sanitise benchmark common-check force deb native-deb release audit-authorities
+all: $(TARGET)
+force:
 common-check:
-	@if test ! -f common/VERSION; then git submodule update --init --depth 1 -- common; fi
-	@grep -qx "$(COMMON_VERSION)" common/VERSION
-	@if test -e common/.git; then git -C common rev-parse HEAD | grep -qx "$(COMMON_REVISION)"; fi
-	@test ! -d include/infiltratr || { echo "Copied Common headers forbidden" >&2; exit 1; }
-	@test ! -f src/arithmetic.c -a ! -f src/core.c -a ! -f src/dynlib.c -a ! -f src/temporal.c || { echo "Private Common sources forbidden" >&2; exit 1; }
-$(COMMON_ARCHIVE): Makefile | common-check
-	@mkdir -p "$(COMMON_BUILD_DIR)"
-	$(MAKE) -C common CC="$(CC)" BUILD_DIR="$(COMMON_BUILD_DIR)" CFLAGS="$(CFLAGS) -Wno-missing-profile" all
-$(BUILD_DIR)/obj/%.o: src/%.c Makefile | common-check
-	@mkdir -p "$(@D)"
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEP_CFLAGS) -MMD -MP -c "$<" -o "$@"
-.PHONY: all check audit-authorities clean
-all: $(TARGET_STAMP)
-$(TARGET_STAMP): $(OBJECTS) $(COMMON_ARCHIVE) exports.map Makefile
-	@mkdir -p "$(BUILD_DIR)"
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEP_CFLAGS) -shared $(OBJECTS) $(COMMON_ARCHIVE) \
-	    -Wl,--version-script=exports.map -Wl,-z,defs -Wl,--gc-sections \
-	    $(LDFLAGS) -o "$(TARGET)" $(LDLIBS)
-	@touch "$@"
-check: $(TARGET_STAMP)
-	bash common/calendar-tools/check.sh "$(TARGET)"
-audit-authorities: $(TARGET_STAMP)
-	bash common/calendar-tools/check.sh "$(TARGET)" --authorities
--include $(OBJECTS:.o=.d)
-clean:
-	rm -rf "$(BUILD_DIR)"
-
-.PHONY: release deb native-deb
-release:
-	bash packaging/installer/build.sh release
+	@if [[ ! -f common/VERSION ]]; then git submodule update --init --depth 1 -- common; fi
+	@grep -Fxq "$(COMMON_VERSION)" common/VERSION
+	@if [[ -e common/.git ]]; then test "$$(git -C common rev-parse HEAD)" = "$(COMMON_REVISION)"; fi
+	@sha256sum -c --quiet tools/headers.sha256
+$(API): | common-check
+	@test -s "$@"
+$(OPTS): force | common-check
+	@mkdir -p "$(B)"
+	@printf '%s\n' '$(CXX) $(PROFILE) $(CXXOPTS) $(OPT) $(DEF) $(LINK)' > "$@.next"
+	@if cmp -s "$@.next" "$@"; then rm "$@.next"; else mv "$@.next" "$@"; fi
+$(B)/provider.o: src/provider.cpp $(wildcard src/*.hpp) $(API) $(OPTS) tests/train.cpp Makefile
+ifeq ($(PROFILE),aggressive)
+	rm -rf -- "$(PGO)"
+	mkdir -p "$(PGO)"
+	$(CXX) $(CXXOPTS) $(OPT) $(DEF) -fprofile-generate="$(PGO)" -c "$<" -o "$@"
+	$(CXX) $(CXXOPTS) -O2 -c tests/train.cpp -o "$(B)/train.o"
+	$(CXX) $(OPT) -fprofile-generate="$(PGO)" "$(B)/train.o" "$@" -o "$(B)/train"
+	"$(B)/train"
+	@test -n "$$(find "$(PGO)" -name '*.gcda' -print -quit)"
+	$(CXX) $(CXXOPTS) $(OPT) $(DEF) -fprofile-use="$(PGO)" -Werror=missing-profile -fprofile-correction -c "$<" -o "$@"
+else
+	$(CXX) $(CXXOPTS) $(OPT) $(DEF) -c "$<" -o "$@"
+endif
+$(TARGET): $(B)/provider.o exports.map
+	$(CXX) $(DEF) $(OPT) $(LINK) "$<" -o "$@"
+$(B)/contract: tests/contract.cpp tests/module.hpp $(wildcard src/*.hpp) $(API) $(OPTS)
+	$(CXX) $(CXXOPTS) -O2 "$<" -ldl -o "$@"
+check: all $(B)/contract
+	bash tools/verify.sh "$(NAME)" "$(B)/contract"
+audit-authorities: check
+verify-installed: $(B)/contract
+	bash tools/verify.sh "$(TEST_MODULE)" "$(B)/contract"
+benchmark: all
+	@test -f "$(BASELINE)" || { echo 'Set BASELINE to the original module'; exit 2; }
+	$(CXX) $(CXXOPTS) -O3 tests/benchmark.cpp -ldl -o "$(B)/benchmark"
+	"$(B)/benchmark" "$(BASELINE)" "$(NAME)"
+sanitise: $(OPTS) $(API)
+	$(CXX) $(CXXOPTS) -g -O1 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=all src/provider.cpp -o "$(B)/checked.so"
+	$(CXX) $(CXXOPTS) -g -O1 -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all tests/contract.cpp -ldl -o "$(B)/checked"
+	"$(B)/checked" "$(abspath $(B))/checked.so"
 deb:
-	bash packaging/installer/build.sh deb --profile portable
+	+bash packaging/installer/build.sh deb --profile portable
 native-deb:
-	bash packaging/installer/build.sh deb --profile aggressive
+	+bash packaging/installer/build.sh deb --profile aggressive
+release:
+	+bash packaging/installer/build.sh release
+clean:
+	rm -rf build
