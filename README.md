@@ -2,9 +2,9 @@
 
 The Republic of China epoch corresponds to Gregorian 1912. The Minguo system is common on Taiwanese civil records. A year before the epoch carries a separate era marker. A short bare number without its era can be ambiguous.
 
-The InfiltratorOS calendar resource `minguo` implements the rules in the [Republic of China Minguo Calendar manual](docs/GUIDE.pdf). The PDF includes the historical convention, calculations, numerical limits, worked examples, vocabulary, public interface, reconstruction procedure, tests and sources.
+The InfiltratorOS calendar resource `minguo` implements the rules in the [Republic of China Minguo Calendar manual](docs/GUIDE.pdf). The PDF includes the historical convention, calculations, numerical limits, worked examples, vocabulary, public interface, reconstruction procedure and tests.
 
-- [History, cultural use, regional variants and annotated sources](docs/HISTORY.md) · also in the [manual](docs/GUIDE.pdf#page=13) from page 13
+- [History, cultural use and regional variants](docs/HISTORY.md) · also in the [manual](docs/GUIDE.pdf#page=13) from page 13
 - [Source history](SOURCE.md)
 
 ## Build and verify
