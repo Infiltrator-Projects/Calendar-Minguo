@@ -23,3 +23,7 @@ The portable resource is `build/Republic of China Minguo Calendar.so`. Use `make
 ## Model boundary
 
 This is a year numbering convention. A traditional lunar date on a Taiwanese document still needs the appropriate lunisolar conversion.
+
+## Installed files
+
+The portable and native packages install `/System/Libraries/Calendars/Republic of China Minguo.so` and `/System/Resources/Manuals/Calendars/Republic of China Minguo.pdf`. The package identifier remains `calendar-minguo`.
